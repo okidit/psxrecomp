@@ -29,6 +29,11 @@ int psx_sdl_audio_queue(
 void psx_sdl_audio_lock(SDL_AudioDeviceID device);
 void psx_sdl_audio_unlock(SDL_AudioDeviceID device);
 
+/* Env-gated master-output capture (PSX_AUDIO_CAPTURE=<path.wav>): PCM frames
+ * pushed to the device since boot. Zero when capture is off. Used to record
+ * SPU-sequenced FMV music (which has no disc stream) for the Extras gallery. */
+Uint64 psx_sdl_audio_capture_frames(void);
+
 #ifdef __cplusplus
 }
 #endif

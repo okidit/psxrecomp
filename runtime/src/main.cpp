@@ -7,6 +7,7 @@
 
 #include "cpu_state.h"
 #include "psx_scheduler.h"   /* psx_scheduler_run — deterministic TCB scheduler */
+#include "movie_player.h"    /* Android movie substitution (F2) */
 #include "parity_trace.h"    /* general two-process control-flow parity ring */
 #include "device_trace.h"    /* general two-process device-event cycle ring */
 #include "psx_interpreter.h"
@@ -6551,6 +6552,9 @@ static void ingame_opt_interp_activate(char *msg, int cap) {
 static std::vector<std::string> g_disc_set;
 static int g_disc_current = 0;
 
+/* cdrom.c hook: manifest disc numbers are 1-based roster indices. */
+extern "C" int movie_subst_current_disc(void) { return g_disc_current; }
+
 static int disc_other_index(void) {
     const int n = (int)g_disc_set.size();
     if (n < 2) return -1;
@@ -7507,6 +7511,49 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
      * by any resume_at (savestate / selfcheck / RB) during that quantum — the
      * next tick has a live native chain under its dispatch again. */
     psx_scheduler_top_level_resume_clear();
+    /* Android movie substitution (F2 v2): consume a pending trigger by
+     * opening the external movie as a session whose frames feed MDEC
+     * DMA-out (movie_player.cpp). The guest keeps its authentic CD/MDEC
+     * timeline — no pausing, no catch-up pacing. */
+    {
+        static int s_movie_test_done = 0;
+        if (!s_movie_test_done) {
+            if (const char* t = std::getenv("PSX_MOVIE_TEST")) {
+                s_movie_test_done = 1;
+                double maxsec = 5.0;
+                if (const char* m = std::getenv("PSX_MOVIE_TEST_MAXSEC"))
+                    maxsec = std::atof(m);
+                const std::string avi = std::string(movie_subst_exe_dir()) +
+                    "/android_assets/movies/" + t + ".mjpeg.avi";
+                std::string wav = avi;
+                const std::string suf = ".mjpeg.avi";
+                if (wav.size() >= suf.size() &&
+                    wav.compare(wav.size() - suf.size(), suf.size(), suf) == 0)
+                    wav.replace(wav.size() - suf.size(), suf.size(), ".wav");
+                const int fin = movie_player_play_file(avi.c_str(), wav.c_str(), maxsec);
+                std::fprintf(stdout, "psxrecomp: movie test %s %s\n", t,
+                             fin > 0 ? "finished" : (fin == -1 ? "maxsec reached (playing ok)" : "skipped/failed"));
+                std::fflush(stdout);
+                if (std::getenv("PSX_MOVIE_TEST_EXIT")) std::exit(0);
+            }
+        }
+        MovieSubstEntry me;
+        if (movie_subst_take_pending(&me)) {
+            if (psx_netplay_active()) {
+                std::fprintf(stdout,
+                             "psxrecomp: android movie %s skipped (netplay)\n", me.file);
+            } else if (movie_subst_begin(&me)) {
+                std::fprintf(stdout,
+                             "psxrecomp: android movie session begin: %s (disc %d LBA %u..%u str %dx%d)\n",
+                             me.file, me.disc, me.start_lba, me.end_lba, me.str_w, me.str_h);
+            } else {
+                std::fprintf(stdout,
+                             "psxrecomp: android movie %s failed to open; disc movie continues\n",
+                             me.file);
+            }
+            std::fflush(stdout);
+        }
+    }
     int probe_turbo = 0;
     int probe_reached = 0;
     struct PostLoadProbeScope {
@@ -12142,6 +12189,16 @@ int main(int argc, char** argv) {
     std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
     std::fprintf(stderr, "psxrecomp: main() entered\n");
     std::fflush(stderr);
+    /* Headless decode self-test (before any SDL init): decode frames of an
+     * extracted Android movie and exit. PSX_MOVIE_TEST_DECODE=<stem>. */
+    if (const char* dt = std::getenv("PSX_MOVIE_TEST_DECODE")) {
+        const std::string exe_dir = exe_dir_from_argv(argv[0]).string();
+        const std::string avi = exe_dir + "/android_assets/movies/" + dt + ".mjpeg.avi";
+        const std::string wav = exe_dir + "/android_assets/movies/" + dt + ".wav";
+        const int n = movie_player_decode_test(avi.c_str(), wav.c_str(), 30);
+        std::fprintf(stderr, "psxrecomp: movie decode test %s -> %d frames\n", dt, n);
+        return n > 0 ? 0 : 1;
+    }
 #if defined(RECOMP_LAUNCHER)
     launcher_boot_timing_mark("host:main_enter");
 #endif
@@ -15598,6 +15655,13 @@ session_reboot:
         }
     }
 
+    {
+        const std::string ed = exe_dir_from_argv(argv[0]).string();
+        const int mc = movie_subst_init(ed.c_str());
+        if (mc > 0)
+            std::fprintf(stdout,
+                         "psxrecomp: android movie substitution armed (%d entries)\n", mc);
+    }
     psx_scheduler_run(&cpu);
     if (psx_return_to_lobby_requested() && g_netplay_from_lobby)
         goto soft_return_lobby;

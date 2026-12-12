@@ -962,6 +962,123 @@ def run_prepare_disc(
     return cue.resolve()
 
 
+def resolve_android_apk(
+    project_root: Path, arg_value: str, progress: ProgressReporter
+) -> Optional[Path]:
+    """APK from --android-apk (file or dir) or autodetect <root>/android/*.apk."""
+    if arg_value:
+        p = Path(arg_value).expanduser()
+        p = (project_root / p).resolve() if not p.is_absolute() else p.resolve()
+        if p.is_file():
+            return p
+        if p.is_dir():
+            apks = sorted(p.glob("*.apk"))
+            if len(apks) == 1:
+                return apks[0]
+            raise RuntimeError(
+                f"--android-apk dir must contain exactly one .apk: {p} "
+                f"(found {len(apks)})"
+            )
+        raise RuntimeError(f"--android-apk not found: {p}")
+    folder = project_root / "android"
+    apks = sorted(folder.glob("*.apk")) if folder.is_dir() else []
+    if len(apks) == 1:
+        return apks[0]
+    if len(apks) > 1:
+        progress.log(
+            f"WARNING: multiple APKs in {folder}; pass --android-apk to "
+            "choose. Skipping android assets."
+        )
+    return None
+
+
+def run_android_assets(
+    project_root: Path,
+    config: Path,
+    apk: Path,
+    progress: ProgressReporter,
+) -> Optional[Path]:
+    """Run tools/android_assets.py; None when disabled in game.toml."""
+    script = ROOT / "tools" / "android_assets.py"
+    if not script.is_file():
+        raise RuntimeError(f"missing {script}")
+    progress.phase(
+        "android_assets", pct=0.2, message="Extracting Android assets..."
+    )
+    cmd = [
+        sys.executable,
+        str(script),
+        str(apk),
+        "--config",
+        str(config),
+        "--project-root",
+        str(project_root),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=str(project_root), capture_output=True, text=True
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    for line in out.splitlines():
+        if line.strip():
+            progress.log(line)
+    if proc.returncode != 0:
+        raise RuntimeError(f"android_assets failed (exit {proc.returncode})")
+    marker = "RESULT_MANIFEST="
+    raw = None
+    for line in out.splitlines():
+        if line.startswith(marker):
+            raw = line[len(marker):].strip()
+    if raw is None:
+        raise RuntimeError("android_assets did not print RESULT_MANIFEST=")
+    if not raw:
+        return None
+    return Path(raw).resolve()
+
+
+def run_ps1_assets(
+    project_root: Path,
+    config: Path,
+    disc_paths: list[Path],
+    progress: ProgressReporter,
+) -> Optional[Path]:
+    """Run tools/ps1_assets.py; None when disabled in game.toml."""
+    script = ROOT / "tools" / "ps1_assets.py"
+    if not script.is_file():
+        raise RuntimeError(f"missing {script}")
+    progress.phase(
+        "ps1_assets", pct=0.2, message="Carving PS1 movies from discs..."
+    )
+    cmd = [
+        sys.executable,
+        str(script),
+        "--config",
+        str(config),
+        "--project-root",
+        str(project_root),
+    ]
+    for d in disc_paths:
+        cmd += ["--disc", str(d)]
+    proc = subprocess.run(
+        cmd, cwd=str(project_root), capture_output=True, text=True
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    for line in out.splitlines():
+        if line.strip():
+            progress.log(line)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ps1_assets failed (exit {proc.returncode})")
+    marker = "RESULT_MANIFEST="
+    raw = None
+    for line in out.splitlines():
+        if line.startswith(marker):
+            raw = line[len(marker):].strip()
+    if raw is None:
+        raise RuntimeError("ps1_assets did not print RESULT_MANIFEST=")
+    if not raw:
+        return None
+    return Path(raw).resolve()
+
+
 def cmd_generate(args: argparse.Namespace, progress: ProgressReporter) -> int:
     config = Path(args.config).expanduser().resolve()
     if not config.is_file():
@@ -1049,6 +1166,53 @@ def cmd_generate(args: argparse.Namespace, progress: ProgressReporter) -> int:
                 code=EXIT_ERROR,
             )
             return EXIT_ERROR
+
+    # ---- Android assets (optional; only when an APK is provided) ----
+    if not bool(getattr(args, "no_android", False)):
+        android_sec = secs.get("android_assets") or {}
+        if android_sec.get("enabled", True) is not False:
+            try:
+                apk = resolve_android_apk(
+                    project_root,
+                    str(getattr(args, "android_apk", "") or ""),
+                    progress,
+                )
+            except Exception as exc:  # noqa: BLE001
+                progress.error(str(exc), code=EXIT_USAGE)
+                return EXIT_USAGE
+            if apk is not None:
+                progress.log(f"Android APK: {apk}")
+                try:
+                    manifest = run_android_assets(
+                        project_root, config, apk, progress
+                    )
+                    if manifest is not None:
+                        progress.log(f"Android assets ready: {manifest}")
+                except Exception as exc:  # noqa: BLE001
+                    progress.error(str(exc), code=EXIT_ERROR)
+                    return EXIT_ERROR
+
+    # ---- PS1 movies for the Extras gallery (opt-in via [ps1_assets]) ----
+    if not bool(getattr(args, "no_ps1_assets", False)):
+        ps1_sec = secs.get("ps1_assets")
+        if ps1_sec is not None and ps1_sec.get("enabled", True) is not False:
+            ps1_discs: list[Path] = [working_disc]
+            roster = game.get("discs") or []
+            for extra in roster[1:] if isinstance(roster, list) else []:
+                ep = Path(str(extra)).expanduser()
+                if not ep.is_absolute():
+                    ep = project_root / ep
+                if ep.is_file() and ep.resolve() not in ps1_discs:
+                    ps1_discs.append(ep.resolve())
+            try:
+                ps1_manifest = run_ps1_assets(
+                    project_root, config, ps1_discs, progress
+                )
+                if ps1_manifest is not None:
+                    progress.log(f"PS1 assets ready: {ps1_manifest}")
+            except Exception as exc:  # noqa: BLE001
+                progress.error(str(exc), code=EXIT_ERROR)
+                return EXIT_ERROR
 
     # ---- BIOS backends (local only; CI ships none) ----
     fw = ensure_framework(project_root, progress=progress)
@@ -2072,6 +2236,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-toolchain-download",
         action="store_true",
         help="when emitters are missing, do not download cmake-clang-v1",
+    )
+    g.add_argument(
+        "--android-apk",
+        default="",
+        help="Android .apk (file or dir) for [android_assets] extraction; "
+        "default: autodetect android/*.apk under the project root",
+    )
+    g.add_argument(
+        "--no-android",
+        action="store_true",
+        help="skip Android asset extraction even if android/*.apk exists",
+    )
+    g.add_argument(
+        "--no-ps1-assets",
+        action="store_true",
+        help="skip carving PS1 movie runs ([ps1_assets] in game.toml)",
     )
     g.set_defaults(handler=cmd_generate)
 

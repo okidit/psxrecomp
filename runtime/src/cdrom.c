@@ -20,6 +20,7 @@
 #include "interrupts.h"
 #include "psx_cycles.h"
 #include "psx_netplay.h"
+#include "movie_player.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1417,6 +1418,8 @@ static int maybe_deliver_xa_audio(const uint8_t* raw_data, int lba,
 
 static int read_sector_at(int min, int sec, int sect) {
     int lba = msf_to_lba(min, sec, sect);
+    /* (Android substitution tracking lives after the sector fetch below,
+     * where user_data holds this sector for STR header dims.) */
     uint8_t user_data[SECTOR_SIZE];
     uint8_t raw_data[RAW_SECTOR_SIZE];
     int have_raw = 0;
@@ -1436,9 +1439,35 @@ static int read_sector_at(int min, int sec, int sect) {
         memset(user_data, 0, sizeof(user_data));
     }
 
+    /* Android substitution session tracking (movie_player.h): while a
+     * session is active, leaving its LBA range ends it; otherwise note
+     * this read (with STR dims from this sector's header) for triggering. */
+    {
+        uint32_t as = 0, ae = 0;
+        if (movie_subst_active_range(&as, &ae)) {
+            if ((uint32_t)lba < as || (uint32_t)lba > ae)
+                movie_subst_end();
+        } else {
+            int sw = 0, sh = 0;
+            uint16_t st0 = (uint16_t)(user_data[0] | (user_data[1] << 8));
+            uint16_t ty0 = (uint16_t)(user_data[2] | (user_data[3] << 8));
+            if (st0 == 0x0160 && ty0 == 0x8001) {
+                sw = (int)(uint16_t)(user_data[16] | (user_data[17] << 8));
+                sh = (int)(uint16_t)(user_data[18] | (user_data[19] << 8));
+            }
+            extern int movie_subst_current_disc(void);
+            movie_subst_note_read(movie_subst_current_disc(), (uint32_t)lba,
+                                  mode_reg, xa_stream_active, sw, sh);
+        }
+    }
+
     delivery = classify_raw_sector(raw_data, have_raw);
+    /* Substituted movie with its own audio: suppress disc XA delivery
+     * (the session WAV plays instead; spells are silent either way). */
     delivery.xa_audio_delivered =
-        (uint8_t)maybe_deliver_xa_audio(raw_data, lba, &delivery);
+        (uint8_t)(movie_subst_has_audio()
+                      ? 0
+                      : maybe_deliver_xa_audio(raw_data, lba, &delivery));
     delivery.data_delivered = 1;
     if (delivery.xa_audio_delivered ||
         ((mode_reg & 0x08u) && xa_is_audio_realtime(&delivery))) {

@@ -76,6 +76,14 @@ static void ensure_loaded(void) {
     s_loaded = 1;
     recomp_cheats_load(&s_list);
     recount();
+    {
+        int en = 0;
+        for (int i = 0; i < s_list.count; ++i)
+            if (s_list.cheats[i].enabled) en++;
+        fprintf(stdout, "psxrecomp: cheats loaded (%d, %d enabled, file %s)\n",
+                s_list.count, en, recomp_cheats_path());
+        fflush(stdout);
+    }
 }
 
 extern "C" void psx_cheats_reload(void) {

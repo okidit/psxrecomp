@@ -1,4 +1,5 @@
 #include "mdec.h"
+#include "movie_player.h"
 #include "psx_align.h"
 #include "pst_wire.h"
 #include "psx_cycles.h"
@@ -6,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 /* x86-64 always has SSE2; MSVC x64 does not define __SSE2__. */
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || \
@@ -651,6 +653,10 @@ static void execute_decode(void) {
     uint32_t pos = 0;
     uint32_t end = mdec.input_count;
     g_mdec_decode_count++;
+    /* Android substitution: advance the external movie to the guest frame
+     * being decoded (colour frames only; luma path is texture decode). */
+    if (movie_subst_active() && mdec.output_depth >= 2)
+        movie_subst_on_mdec_frame();
     clear_output();
     mdec.decode_macroblocks = 0;
     mdec.decode_blocks = 0;
@@ -965,6 +971,12 @@ uint32_t mdec_dma_read_word(void) {
         trace_event(MDEC_EVT_OUTPUT_DRAINED, mdec.output_size);
         clear_output();
     }
+    /* Android substitution: serve this DMA-out word from the external
+     * movie frame matched to the guest frame (stream counters/status
+     * above are the disc decode's own, unaffected). */
+    if (movie_subst_active() && mdec.output_depth >= 2)
+        value = movie_subst_next_word(mdec.output_depth, mdec.output_bit15,
+                                      mdec.output_signed);
     return value;
 }
 
