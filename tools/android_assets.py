@@ -298,8 +298,17 @@ def usm_demux(data: bytes):
 
     Subheader type (+6): 1=stream header (skip), 2=marker chunk (skip),
     3=data chunk prefixed by an @UTF chunk-index table (skip table),
-    0=data (keep body)."""
-    video, audio = bytearray(), bytearray()
+    0=data (keep body).
+
+    Audio needs care: each @SFA data chunk body is a run of 18-byte ADX
+    frames padded to the chunk boundary, so naive concatenation destroys
+    frame alignment (and the per-chunk end flags stop ffmpeg after ~1 s).
+    Rebuild a proper ADX stream: per-chunk trim to a multiple of 18
+    (first chunk carries the 44-byte header) behind a reconstructed
+    288-byte header with the (c)CRI copyright mark at offset 282, which
+    is what ffmpeg's ADX demuxer validates."""
+    video = bytearray()
+    audio_chunks = []
     off = 0
     while off + 8 <= len(data):
         sig = data[off:off + 4].decode('latin1')
@@ -310,14 +319,30 @@ def usm_demux(data: bytes):
             pay = data[off + 8:off + 8 + size]
             ctype = struct.unpack_from('>H', pay, 6)[0] if len(pay) >= 8 else 0
             body = pay[24:]
-            tgt = video if sig == '@SFV' else audio
-            if ctype == 0:
-                tgt += body
-            elif ctype == 3 and body[:4] == b'@UTF':
-                skip = 8 + struct.unpack_from('>I', body, 4)[0]
-                tgt += body[skip:]
+            if sig == '@SFV':
+                if ctype == 0:
+                    video += body
+                elif ctype == 3 and body[:4] == b'@UTF':
+                    skip = 8 + struct.unpack_from('>I', body, 4)[0]
+                    video += body[skip:]
+            elif ctype == 0:
+                audio_chunks.append(body)
         off += 8 + size
-    return bytes(video), bytes(audio)
+    audio = b''
+    if audio_chunks:
+        first = audio_chunks[0]
+        if len(first) >= 44 and first[:2] == b'\x80\x00':
+            hdr = bytearray(288)
+            hdr[:44] = first[:44]
+            hdr[282:288] = b'(c)CRI'
+            frames = bytearray()
+            for i, body in enumerate(audio_chunks):
+                fr = body[44:] if i == 0 else body
+                frames += fr[:(len(fr) // 18) * 18]
+            audio = bytes(hdr) + bytes(frames)
+        else:
+            audio = b''.join(audio_chunks)
+    return bytes(video), audio
 
 
 # --------------------------------------------------------------------------
@@ -465,14 +490,14 @@ def load_android_config(project_root: Path, config_path: Path | None):
 def transcode_movie(ffmpeg: Path, usm: bytes, stem: str, movies_dir: Path, force: bool):
     avi = movies_dir / f'{stem}.mjpeg.avi'
     wav = movies_dir / f'{stem}.wav'
-    have_avi = avi.is_file() and avi.stat().st_size > 1024
-    if have_avi and not force:
-        print(f"  skip (exists): {avi.name}")
-        return avi.name, wav.exists()
     _name, fps = usm_headers(usm)
     video, audio = usm_demux(usm)
     if not video:
         raise SystemExit(f"{stem}: USM demux produced no video stream")
+    have_avi = avi.is_file() and avi.stat().st_size > 1024
+    if have_avi and not force and (wav.is_file() or len(audio) <= 65536):
+        print(f"  skip (exists): {avi.name}")
+        return avi.name, wav.is_file()
     with tempfile.TemporaryDirectory(prefix='psx-and-') as td:
         vp = Path(td) / 'v.m1v'; vp.write_bytes(video)
         cmd = [str(ffmpeg), '-v', 'error', '-r', f'{fps:.4f}', '-i', str(vp),
